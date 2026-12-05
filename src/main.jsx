@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Upload,
@@ -16,8 +16,29 @@ import "./styles.css";
 
 const DEFAULT_IMAGE = "/default-portrait.webp";
 const VIDEO_FPS = 30;
-const VIDEO_WIDTH = 1280;
-const VIDEO_HEIGHT = 720;
+const VIDEO_SIZES = {
+  vertical: { width: 1080, height: 1920 }, // YouTube Shorts / Reels
+  landscape: { width: 1920, height: 1080 },
+};
+const END_HOLD_MS = 2000; // how long the finished drawing stays on screen
+const WORK_SIZE = 900; // longest side of the image used for tracing
+const PEN_LIFT = 8; // short pause between two curves
+const DEFAULT_THRESHOLD = 105; // "Edge sensitivity" (higher = fewer details)
+const DEFAULT_MIN_LENGTH = 14; // "Shortest curve" in pixels (higher = cleaner)
+const GOLD_SHADES = ["#e8a860", "#f2bd72", "#cf8f55", "#f7cf8a"];
+const BLUE_SHADES = ["#2fb4e9", "#1e93d6"];
+const EMPTY_ART = { curves: [], ends: [], total: 0, width: 0, height: 0, segStarts: [], segments: 0 };
+const FIELD_STYLE = {
+  width: "100%",
+  margin: "6px 0 14px",
+  padding: "8px 10px",
+  borderRadius: 6,
+  border: "1px solid #26344d",
+  background: "#0d1422",
+  color: "#dbe7f7",
+  fontSize: 12,
+  boxSizing: "border-box",
+};
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
@@ -32,131 +53,375 @@ function loadImage(src) {
   });
 }
 
-/*
- * Draws only the mathematical graph.
- * This function is shared by the on-page preview and the exported video.
- */
-function drawPlot(ctx, width, height, dimensions, strokes, amount) {
-  ctx.clearRect(0, 0, width, height);
-  ctx.fillStyle = "#090d16";
-  ctx.fillRect(0, 0, width, height);
+/* ---------- 1. Find thin edges (Canny edge detection) ---------- */
 
-  if (!dimensions.width || !dimensions.height || !strokes.length) return;
+function blur(source, width, height) {
+  const kernel = [1, 4, 6, 4, 1];
+  const temp = new Float32Array(width * height);
+  const output = new Float32Array(width * height);
 
-  const pad = Math.max(28, Math.min(width, height) * 0.055);
-  const scale = Math.min(
-    (width - pad * 2) / dimensions.width,
-    (height - pad * 2) / dimensions.height
-  );
-  const plotW = dimensions.width * scale;
-  const plotH = dimensions.height * scale;
-  const ox = (width - plotW) / 2;
-  const oy = (height - plotH) / 2;
-
-  // Graph-paper grid.
-  ctx.save();
-  ctx.lineWidth = 1;
-  const gridStep = Math.max(18, Math.min(32, Math.round(width / 45)));
-  for (let x = ox % gridStep; x < width; x += gridStep) {
-    ctx.strokeStyle = "rgba(135,158,190,.105)";
-    ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, height);
-    ctx.stroke();
-  }
-  for (let y = oy % gridStep; y < height; y += gridStep) {
-    ctx.strokeStyle = "rgba(135,158,190,.105)";
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(width, y);
-    ctx.stroke();
-  }
-
-  // Main axes.
-  ctx.strokeStyle = "rgba(178,199,226,.40)";
-  ctx.lineWidth = 1.2;
-  ctx.beginPath();
-  ctx.moveTo(0, height / 2);
-  ctx.lineTo(width, height / 2);
-  ctx.moveTo(width / 2, 0);
-  ctx.lineTo(width / 2, height);
-  ctx.stroke();
-
-  // Draw the contour strokes in their top-to-bottom order.
-  const safeAmount = clamp(amount, 0, 1);
-  const total = strokes.length * safeAmount;
-  const completeCount = Math.min(strokes.length, Math.floor(total));
-  const partialAmount = total - completeCount;
-
-  ctx.save();
-  ctx.translate(ox, oy);
-  ctx.scale(scale, scale);
-  ctx.lineCap = "round";
-  ctx.lineJoin = "round";
-
-  for (let i = 0; i < completeCount; i++) {
-    const points = strokes[i];
-    if (!points || points.length < 2) continue;
-
-    ctx.beginPath();
-    ctx.moveTo(points[0][0], points[0][1]);
-    for (let j = 1; j < points.length; j++) {
-      ctx.lineTo(points[j][0], points[j][1]);
-    }
-    ctx.strokeStyle = `hsla(${207 + (i % 7) * 2}, 82%, 66%, .92)`;
-    ctx.lineWidth = 1.25 / scale;
-    ctx.stroke();
-  }
-
-  // The current stroke glows slightly as the plotter draws it.
-  if (completeCount < strokes.length && partialAmount > 0) {
-    const points = strokes[completeCount];
-    if (points?.length) {
-      const pointCount = Math.max(
-        1,
-        Math.min(points.length, Math.ceil(points.length * partialAmount))
-      );
-
-      ctx.beginPath();
-      ctx.moveTo(points[0][0], points[0][1]);
-      for (let j = 1; j < pointCount; j++) {
-        ctx.lineTo(points[j][0], points[j][1]);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let sum = 0;
+      for (let k = -2; k <= 2; k++) {
+        sum += source[y * width + clamp(x + k, 0, width - 1)] * kernel[k + 2];
       }
-      ctx.strokeStyle = "rgba(140, 201, 255, .98)";
-      ctx.lineWidth = 1.7 / scale;
-      ctx.shadowColor = "rgba(91, 174, 255, .8)";
-      ctx.shadowBlur = 7 / scale;
-      ctx.stroke();
-      ctx.shadowBlur = 0;
+      temp[y * width + x] = sum / 16;
     }
   }
-
-  // A faint horizontal sweep makes the top-to-bottom reveal easier to follow.
-  const sweepY = dimensions.height * safeAmount;
-  ctx.beginPath();
-  ctx.moveTo(0, sweepY);
-  ctx.lineTo(dimensions.width, sweepY);
-  ctx.strokeStyle = "rgba(111, 184, 255, .28)";
-  ctx.lineWidth = 1 / scale;
-  ctx.shadowColor = "rgba(111, 184, 255, .65)";
-  ctx.shadowBlur = 9 / scale;
-  ctx.stroke();
-  ctx.shadowBlur = 0;
-
-  ctx.restore();
-  ctx.restore();
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let sum = 0;
+      for (let k = -2; k <= 2; k++) {
+        sum += temp[clamp(y + k, 0, height - 1) * width + x] * kernel[k + 2];
+      }
+      output[y * width + x] = sum / 16;
+    }
+  }
+  return output;
 }
 
-/*
- * Sobel edge extraction. Strokes are sorted by their vertical position,
- * so the graph is revealed row by row from the top of the portrait downward.
- */
-async function extractStrokes(src, threshold, detail) {
+function detectEdges(gray, width, height, high) {
+  const smooth = blur(gray, width, height);
+  const magnitude = new Float32Array(width * height);
+  const direction = new Uint8Array(width * height);
+
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const i = y * width + x;
+      const gx =
+        -smooth[i - width - 1] + smooth[i - width + 1] -
+        2 * smooth[i - 1] + 2 * smooth[i + 1] -
+        smooth[i + width - 1] + smooth[i + width + 1];
+      const gy =
+        -smooth[i - width - 1] - 2 * smooth[i - width] - smooth[i - width + 1] +
+        smooth[i + width - 1] + 2 * smooth[i + width] + smooth[i + width + 1];
+
+      magnitude[i] = Math.hypot(gx, gy);
+      let angle = (Math.atan2(gy, gx) * 180) / Math.PI;
+      if (angle < 0) angle += 180;
+      direction[i] = angle < 22.5 || angle >= 157.5 ? 0 : angle < 67.5 ? 1 : angle < 112.5 ? 2 : 3;
+    }
+  }
+
+  // Keep only the sharpest pixel across each edge.
+  const low = high * 0.4;
+  const offsets = [1, width + 1, width, width - 1];
+  const candidate = new Uint8Array(width * height);
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const i = y * width + x;
+      const value = magnitude[i];
+      if (value < low) continue;
+      const step = offsets[direction[i]];
+      if (value > magnitude[i - step] && value >= magnitude[i + step]) {
+        candidate[i] = value >= high ? 2 : 1;
+      }
+    }
+  }
+
+  // Keep weak edges only when they are connected to strong ones.
+  const edge = new Uint8Array(width * height);
+  const stack = [];
+  for (let i = 0; i < candidate.length; i++) {
+    if (candidate[i] === 2) {
+      edge[i] = 1;
+      stack.push(i);
+    }
+  }
+  while (stack.length) {
+    const i = stack.pop();
+    for (const step of [-width - 1, -width, -width + 1, -1, 1, width - 1, width, width + 1]) {
+      const j = i + step;
+      if (candidate[j] && !edge[j]) {
+        edge[j] = 1;
+        stack.push(j);
+      }
+    }
+  }
+  return edge;
+}
+
+/* ---------- 2. Connect edge pixels into long curves ---------- */
+
+const NEIGHBOURS = [[1, 0], [0, 1], [-1, 0], [0, -1], [1, 1], [-1, 1], [-1, -1], [1, -1]];
+
+function linkPixels(edge, width, height) {
+  const visited = new Uint8Array(width * height);
+
+  const walk = (start) => {
+    const path = [];
+    let i = start;
+    let dx = 0;
+    let dy = 0;
+    for (;;) {
+      let best = -1;
+      let bestScore = -Infinity;
+      let bestStep = null;
+      for (const step of NEIGHBOURS) {
+        const j = i + step[1] * width + step[0];
+        if (!edge[j] || visited[j]) continue;
+        const length = Math.hypot(step[0], step[1]);
+        // Prefer to carry straight on, then the closest pixel.
+        const score = (step[0] * dx + step[1] * dy) / length - length * 0.5;
+        if (score > bestScore) {
+          best = j;
+          bestScore = score;
+          bestStep = step;
+        }
+      }
+      if (best < 0) return path;
+      visited[best] = 1;
+      path.push([best % width, Math.floor(best / width)]);
+      dx = dx * 0.6 + bestStep[0] * 0.4;
+      dy = dy * 0.6 + bestStep[1] * 0.4;
+      i = best;
+    }
+  };
+
+  const countNeighbours = (i) =>
+    NEIGHBOURS.reduce((n, [x, y]) => n + edge[i + y * width + x], 0);
+
+  const chains = [];
+  // First pass starts at line ends, second pass picks up closed loops.
+  for (const endsOnly of [true, false]) {
+    for (let i = 0; i < edge.length; i++) {
+      if (!edge[i] || visited[i] || (endsOnly && countNeighbours(i) !== 1)) continue;
+      visited[i] = 1;
+      const forward = walk(i);
+      const backward = walk(i).reverse();
+      chains.push([...backward, [i % width, Math.floor(i / width)], ...forward]);
+    }
+  }
+  return chains;
+}
+
+// Join pieces that almost touch and continue in the same direction.
+function joinChains(chains, gap = 3) {
+  chains.sort((a, b) => b.length - a.length);
+  const cell = gap + 1;
+  const grid = new Map();
+  const used = new Uint8Array(chains.length);
+
+  chains.forEach((chain, id) => {
+    for (const atStart of [true, false]) {
+      const [x, y] = atStart ? chain[0] : chain[chain.length - 1];
+      const key = `${Math.floor(x / cell)},${Math.floor(y / cell)}`;
+      if (!grid.has(key)) grid.set(key, []);
+      grid.get(key).push({ id, atStart });
+    }
+  });
+
+  const extend = (chain) => {
+    for (;;) {
+      const tail = chain[chain.length - 1];
+      const before = chain[Math.max(0, chain.length - 6)];
+      const hx = tail[0] - before[0];
+      const hy = tail[1] - before[1];
+      const cx = Math.floor(tail[0] / cell);
+      const cy = Math.floor(tail[1] / cell);
+      let best = null;
+      let bestScore = Infinity;
+
+      for (let gx = cx - 1; gx <= cx + 1; gx++) {
+        for (let gy = cy - 1; gy <= cy + 1; gy++) {
+          for (const { id, atStart } of grid.get(`${gx},${gy}`) || []) {
+            if (used[id]) continue;
+            const other = atStart ? chains[id] : [...chains[id]].reverse();
+            const distance = Math.hypot(other[0][0] - tail[0], other[0][1] - tail[1]);
+            if (distance > gap) continue;
+            const ahead = other[Math.min(other.length - 1, 5)];
+            const nx = ahead[0] - tail[0];
+            const ny = ahead[1] - tail[1];
+            const cos = (hx * nx + hy * ny) / (Math.hypot(hx, hy) * Math.hypot(nx, ny) || 1);
+            const score = distance - cos * 2;
+            if (cos > 0.2 && score < bestScore) {
+              best = { id, points: other };
+              bestScore = score;
+            }
+          }
+        }
+      }
+      if (!best) return chain;
+      used[best.id] = 1;
+      for (const point of best.points) chain.push(point);
+    }
+  };
+
+  const joined = [];
+  chains.forEach((chain, id) => {
+    if (used[id]) return;
+    used[id] = 1;
+    const line = extend([...chain]).reverse();
+    joined.push(extend(line));
+  });
+  return joined;
+}
+
+/* ---------- 3. Smooth, colour and order the curves ---------- */
+
+function smoothCurve(points) {
+  const first = points[0];
+  const last = points[points.length - 1];
+  const closed = points.length > 8 && Math.hypot(first[0] - last[0], first[1] - last[1]) <= 3;
+  let result = points;
+
+  for (let pass = 0; pass < 3; pass++) {
+    const count = result.length;
+    result = result.map((p, i) => {
+      if (!closed && (i === 0 || i === count - 1)) return p;
+      const a = result[(i - 1 + count) % count];
+      const b = result[(i + 1) % count];
+      return [(a[0] + 2 * p[0] + b[0]) / 4, (a[1] + 2 * p[1] + b[1]) / 4];
+    });
+  }
+  return closed ? [...result, result[0]] : result;
+}
+
+// Ramer-Douglas-Peucker: fewer points, same shape.
+function simplify(points, tolerance = 0.6) {
+  const keep = new Uint8Array(points.length);
+  keep[0] = keep[points.length - 1] = 1;
+  const stack = [[0, points.length - 1]];
+
+  while (stack.length) {
+    const [from, to] = stack.pop();
+    const [ax, ay] = points[from];
+    const dx = points[to][0] - ax;
+    const dy = points[to][1] - ay;
+    const length = Math.hypot(dx, dy);
+    let furthest = -1;
+    let max = tolerance;
+    for (let i = from + 1; i < to; i++) {
+      const px = points[i][0] - ax;
+      const py = points[i][1] - ay;
+      const distance = length ? Math.abs(dy * px - dx * py) / length : Math.hypot(px, py);
+      if (distance > max) {
+        furthest = i;
+        max = distance;
+      }
+    }
+    if (furthest > 0) {
+      keep[furthest] = 1;
+      stack.push([from, furthest], [furthest, to]);
+    }
+  }
+  return points.filter((_, i) => keep[i]);
+}
+
+function curveLength(points) {
+  let total = 0;
+  for (let i = 1; i < points.length; i++) {
+    total += Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]);
+  }
+  return total;
+}
+
+function rgbToHsl(r, g, b) {
+  r /= 255;
+  g /= 255;
+  b /= 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  const d = max - min;
+  if (!d) return [0, 0, l];
+  const s = d / (1 - Math.abs(2 * l - 1));
+  const h = max === r ? ((g - b) / d + 6) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [h * 60, s, l];
+}
+
+// Look at the original picture around a curve to choose its colour.
+function pickColours(points, rgba, width, height, index) {
+  const step = Math.max(1, Math.floor(points.length / 30));
+  let samples = 0;
+  let blueSamples = 0;
+  let red = 0;
+  let green = 0;
+  let blue = 0;
+
+  for (let k = 0; k < points.length; k += step) {
+    const x = Math.round(points[k][0]);
+    const y = Math.round(points[k][1]);
+    let bluePixels = 0;
+    let vivid = [0, 0, 0];
+    let vividScore = -1;
+
+    for (let dy = -2; dy <= 2; dy++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        const p = (clamp(y + dy, 0, height - 1) * width + clamp(x + dx, 0, width - 1)) * 4;
+        const r = rgba[p];
+        const g = rgba[p + 1];
+        const b = rgba[p + 2];
+        const max = Math.max(r, g, b);
+        const min = Math.min(r, g, b);
+        if (max === b && max > 70 && (max - min) / max > 0.35 && b - r > 40) bluePixels++;
+        const score = max - min + max * 0.25; // favour colourful, bright pixels
+        if (score > vividScore) {
+          vivid = [r, g, b];
+          vividScore = score;
+        }
+      }
+    }
+    if (bluePixels >= 5) blueSamples++;
+    red += vivid[0];
+    green += vivid[1];
+    blue += vivid[2];
+    samples++;
+  }
+
+  const [h, s, l] = rgbToHsl(red / samples, green / samples, blue / samples);
+  const saturation = s < 0.12 ? s : Math.min(1, s * 1.25);
+  const shades = blueSamples / samples > 0.4 ? BLUE_SHADES : GOLD_SHADES;
+
+  return {
+    gold: shades[index % shades.length],
+    photo: `hsl(${h.toFixed(0)} ${(saturation * 100).toFixed(0)}% ${(clamp(l, 0.52, 0.82) * 100).toFixed(0)}%)`,
+  };
+}
+
+// The pen always moves on to the nearest unfinished curve, like a hand drawing.
+function orderCurves(curves, width) {
+  const remaining = [...curves];
+  const ordered = [];
+  let pen = [width / 2, 0];
+
+  while (remaining.length) {
+    let bestIndex = 0;
+    let bestDistance = Infinity;
+    let reverse = false;
+    for (let i = 0; i < remaining.length; i++) {
+      const points = remaining[i].points;
+      const start = points[0];
+      const end = points[points.length - 1];
+      const toStart = (start[0] - pen[0]) ** 2 + (start[1] - pen[1]) ** 2;
+      const toEnd = (end[0] - pen[0]) ** 2 + (end[1] - pen[1]) ** 2;
+      if (toStart < bestDistance) {
+        bestIndex = i;
+        bestDistance = toStart;
+        reverse = false;
+      }
+      if (toEnd < bestDistance) {
+        bestIndex = i;
+        bestDistance = toEnd;
+        reverse = true;
+      }
+    }
+    const curve = remaining[bestIndex];
+    remaining[bestIndex] = remaining[remaining.length - 1];
+    remaining.pop();
+    if (reverse) curve.points.reverse();
+    ordered.push(curve);
+    pen = curve.points[curve.points.length - 1];
+  }
+  return ordered;
+}
+
+async function extractCurves(src, threshold, minLength) {
   const image = await loadImage(src);
-  const maxW = 680;
-  const scale = Math.min(1, maxW / image.naturalWidth);
-  const width = Math.max(2, Math.round(image.naturalWidth * scale));
-  const height = Math.max(2, Math.round(image.naturalHeight * scale));
+  const scale = Math.min(2, WORK_SIZE / Math.max(image.naturalWidth, image.naturalHeight));
+  const width = Math.max(8, Math.round(image.naturalWidth * scale));
+  const height = Math.max(8, Math.round(image.naturalHeight * scale));
 
   const offscreen = document.createElement("canvas");
   offscreen.width = width;
@@ -164,91 +429,237 @@ async function extractStrokes(src, threshold, detail) {
   const context = offscreen.getContext("2d", { willReadFrequently: true });
   if (!context) throw new Error("Canvas context unavailable");
 
+  context.fillStyle = "#fff"; // transparent areas become white
+  context.fillRect(0, 0, width, height);
   context.drawImage(image, 0, 0, width, height);
   const rgba = context.getImageData(0, 0, width, height).data;
   const gray = new Float32Array(width * height);
-
   for (let i = 0; i < gray.length; i++) {
     const p = i * 4;
     gray[i] = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
   }
 
-  const edge = new Uint8Array(width * height);
-  for (let y = 1; y < height - 1; y++) {
-    for (let x = 1; x < width - 1; x++) {
-      const i = y * width + x;
-      const gx =
-        -gray[i - width - 1] + gray[i - width + 1] -
-        2 * gray[i - 1] + 2 * gray[i + 1] -
-        gray[i + width - 1] + gray[i + width + 1];
-      const gy =
-        -gray[i - width - 1] - 2 * gray[i - width] - gray[i - width + 1] +
-        gray[i + width - 1] + 2 * gray[i + width] + gray[i + width + 1];
-      if (Math.hypot(gx, gy) >= threshold) edge[i] = 1;
+  const edge = detectEdges(gray, width, height, threshold);
+  const found = joinChains(linkPixels(edge, width, height))
+    .filter((chain) => chain.length >= minLength)
+    .map((chain, index) => {
+      const smooth = smoothCurve(chain);
+      const points = simplify(smooth);
+      return { points, length: curveLength(points), ...pickColours(smooth, rgba, width, height, index) };
+    })
+    .filter((curve) => curve.points.length >= 2 && curve.length > 0);
+
+  const curves = orderCurves(found, width);
+  const ends = [];
+  const segStarts = []; // number of equations before each curve
+  let total = 0;
+  let segments = 0;
+  for (const curve of curves) {
+    total += curve.length + PEN_LIFT;
+    ends.push(total);
+    segStarts.push(segments);
+    segments += curve.points.length - 1;
+
+    // Distance along the curve at every point: tells which line segment
+    // (equation) the pen is on while it draws.
+    const along = new Float32Array(curve.points.length);
+    for (let i = 1; i < curve.points.length; i++) {
+      along[i] = along[i - 1] + Math.hypot(
+        curve.points[i][0] - curve.points[i - 1][0],
+        curve.points[i][1] - curve.points[i - 1][1]
+      );
     }
+    curve.along = along;
   }
 
-  const strokes = [];
-  const rowStep = Math.max(1, Math.round(detail));
+  return { curves, ends, total, width, height, segStarts, segments };
+}
 
-  for (let y = 1; y < height - 1; y += rowStep) {
-    let start = -1;
-    for (let x = 1; x <= width; x++) {
-      const isEdge = x < width && edge[y * width + x] === 1;
-      if (isEdge && start < 0) start = x;
+/* ---------- 4. Draw one curve at a time ---------- */
 
-      if (!isEdge && start >= 0) {
-        if (x - start >= 2) {
-          const points = [];
-          for (let xx = start; xx < x; xx += 2) points.push([xx, y]);
-          points.push([x - 1, y]);
-          if (points.length >= 2) strokes.push(points);
-        }
-        start = -1;
-      }
-    }
+// Which curve is the pen on, and how far along it?
+function locate(art, amount) {
+  if (amount >= 1) return { index: art.curves.length, part: 0 };
+  const target = clamp(amount, 0, 1) * art.total;
+  let low = 0;
+  let high = art.curves.length - 1;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (art.ends[middle] > target) high = middle;
+    else low = middle + 1;
   }
+  const start = low ? art.ends[low - 1] : 0;
+  return { index: low, part: Math.min(target - start, art.curves[low]?.length || 0) };
+}
 
-  // Explicit top-to-bottom order; left-to-right within each sampled row.
-  strokes.sort((a, b) => {
-    const yDifference = a[0][1] - b[0][1];
-    return yDifference || a[0][0] - b[0][0];
+/* ---------- Equations: every curve is a chain of straight pieces,
+ * and every piece is one parametric equation, 0 ≤ t ≤ 1. ---------- */
+
+// How many equations the pen has started drawing.
+function countEquations(art, amount) {
+  if (!art.curves.length) return 0;
+  const { index, part } = locate(art, amount);
+  if (index >= art.curves.length) return art.segments;
+  const along = art.curves[index].along;
+  let low = 0;
+  let high = along.length - 1; // the last point starts no segment
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (along[middle] < part) low = middle + 1;
+    else high = middle;
+  }
+  return art.segStarts[index] + low;
+}
+
+// The curve and the two end points of equation number n (counting from 0).
+function equationAt(art, n) {
+  let low = 0;
+  let high = art.curves.length - 1;
+  while (low < high) {
+    const middle = (low + high + 1) >> 1;
+    if (art.segStarts[middle] <= n) low = middle;
+    else high = middle - 1;
+  }
+  const curve = art.curves[low];
+  const k = n - art.segStarts[low];
+  return { curve, from: curve.points[k], to: curve.points[k + 1] };
+}
+
+// Strokes a curve up to maxLength and returns where the pen tip is.
+function strokeCurve(ctx, points, maxLength = Infinity) {
+  let remaining = maxLength;
+  let tip = points[0];
+  ctx.beginPath();
+  ctx.moveTo(tip[0], tip[1]);
+  for (let i = 1; i < points.length && remaining > 0; i++) {
+    const [ax, ay] = points[i - 1];
+    const [bx, by] = points[i];
+    const segment = Math.hypot(bx - ax, by - ay);
+    const f = segment > remaining ? remaining / segment : 1;
+    tip = [ax + (bx - ax) * f, ay + (by - ay) * f];
+    ctx.lineTo(tip[0], tip[1]);
+    remaining -= segment;
+  }
+  ctx.stroke();
+  return tip;
+}
+
+function drawCaption(ctx, text, width, space) {
+  const size = Math.round(width * (width > 1200 ? 0.032 : 0.058));
+  ctx.font = `700 ${size}px system-ui, sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#ffc93c";
+
+  const lines = [""];
+  for (const word of text.split(/\s+/)) {
+    const next = `${lines[lines.length - 1]} ${word}`.trim();
+    if (ctx.measureText(next).width > width * 0.88 && lines[lines.length - 1]) lines.push(word);
+    else lines[lines.length - 1] = next;
+  }
+  lines.forEach((line, i) => {
+    ctx.fillText(line, width / 2, space * 0.65 + (i - (lines.length - 1) / 2) * size * 1.25);
   });
+}
 
-  return {
-    strokes,
-    width,
-    height,
-    sourceWidth: image.naturalWidth,
-    sourceHeight: image.naturalHeight,
+/*
+ * Used by both the on-page preview and the video export.
+ * Finished curves are kept on a hidden "ink" canvas, so each frame is fast.
+ */
+function createPlotter() {
+  const ink = document.createElement("canvas");
+  const inkContext = ink.getContext("2d");
+  let state = {};
+
+  return (ctx, width, height, art, amount, { colourMode = "gold", caption = "" } = {}) => {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, width, height);
+    if (!art.curves.length) return;
+
+    const { index, part } = locate(art, amount);
+    const captionSpace = caption ? height * 0.18 : 0;
+    const pad = Math.min(width, height) * 0.05;
+    const scale = Math.min(
+      (width - pad * 2) / art.width,
+      (height - captionSpace - pad * 2) / art.height
+    );
+    const ox = (width - art.width * scale) / 2;
+    const oy = captionSpace + (height - captionSpace - art.height * scale) / 2;
+    const setPen = (target) => {
+      target.setTransform(scale, 0, 0, scale, ox, oy);
+      target.lineCap = "round";
+      target.lineJoin = "round";
+      target.lineWidth = Math.max(1.2, Math.min(width, height) / 500) / scale;
+    };
+
+    const stale =
+      state.art !== art || state.width !== width || state.height !== height ||
+      state.colourMode !== colourMode || state.captionSpace !== captionSpace || index < state.done;
+    if (stale) {
+      ink.width = width; // resizing also clears the canvas
+      ink.height = height;
+      state = { art, width, height, colourMode, captionSpace, done: 0 };
+    }
+
+    setPen(inkContext);
+    while (state.done < index) {
+      const curve = art.curves[state.done++];
+      inkContext.strokeStyle = curve[colourMode];
+      strokeCurve(inkContext, curve.points);
+    }
+    ctx.drawImage(ink, 0, 0);
+
+    // The one curve being drawn right now, with a glowing pen tip.
+    if (index < art.curves.length && amount > 0) {
+      const curve = art.curves[index];
+      setPen(ctx);
+      ctx.strokeStyle = curve[colourMode];
+      const [x, y] = strokeCurve(ctx, curve.points, part);
+      ctx.beginPath();
+      ctx.arc(x, y, (Math.min(width, height) / 220) / scale, 0, Math.PI * 2);
+      ctx.fillStyle = "#fff";
+      ctx.shadowColor = curve[colourMode];
+      ctx.shadowBlur = 14;
+      ctx.fill();
+      ctx.shadowBlur = 0;
+    }
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (caption) drawCaption(ctx, caption, width, captionSpace);
   };
 }
 
-function Equation({ stroke, index, width, height }) {
-  const first = stroke[0];
-  const last = stroke[stroke.length - 1];
-  const x1 = (first[0] / width * 2 - 1).toFixed(3);
-  const x2 = (last[0] / width * 2 - 1).toFixed(3);
-  const y = (1 - first[1] / height * 2).toFixed(3);
+/* One row of the equation window, written like
+ *   x(t) = 0.853 + (0.862 − 0.853)t
+ *   y(t) = -0.996 · 0 ≤ t ≤ 1
+ * A side that does not change is written as a plain number. */
+const formatNumber = (value) => (Math.abs(value) < 0.0005 ? 0 : value).toFixed(3);
+
+function formatSide(name, start, end) {
+  const a = formatNumber(start);
+  const b = formatNumber(end);
+  if (a === b) return `${name}(t) = ${a}`;
+  return `${name}(t) = ${a} + (${b} − ${a.startsWith("-") ? `(${a})` : a})t`;
+}
+
+const Equation = memo(function Equation({ from, to, colour, index, width, height }) {
+  const toX = (x) => (x / width) * 2 - 1;
+  const toY = (y) => 1 - (y / height) * 2;
 
   return (
     <div className="equation-row">
-      <span
-        className="eq-icon"
-        style={{ background: `hsl(${205 + (index % 5) * 8} 78% 62%)` }}
-      />
+      <span className="eq-icon" style={{ background: colour }} />
       <div className="eq-copy">
-        <div className="eq-main">
-          x(t) = {x1} + ({x2} − {x1})t
-        </div>
+        <div className="eq-main">{formatSide("x", toX(from[0]), toX(to[0]))}</div>
         <div className="eq-sub">
-          y(t) = {y} <span>· 0 ≤ t ≤ 1</span>
+          {formatSide("y", toY(from[1]), toY(to[1]))} <span>· 0 ≤ t ≤ 1</span>
         </div>
       </div>
       <span className="eq-index">{String(index + 1).padStart(3, "0")}</span>
     </div>
   );
-}
+});
 
 function App() {
   const canvasRef = useRef(null);
@@ -258,14 +669,18 @@ function App() {
   const exportingRef = useRef(false);
   const videoUrlRef = useRef(null);
   const videoFilenameRef = useRef(null);
+  const plotterRef = useRef(null);
+  const jobRef = useRef(0);
 
   const [imageSrc, setImageSrc] = useState(DEFAULT_IMAGE);
   const [imageName, setImageName] = useState("ornate-portrait.webp");
-  const [threshold, setThreshold] = useState(95);
-  const [detail, setDetail] = useState(2);
-  const [duration, setDuration] = useState(12);
-  const [strokes, setStrokes] = useState([]);
-  const [dimensions, setDimensions] = useState({ width: 0, height: 0 });
+  const [threshold, setThreshold] = useState(DEFAULT_THRESHOLD);
+  const [minLength, setMinLength] = useState(DEFAULT_MIN_LENGTH);
+  const [duration, setDuration] = useState(30);
+  const [colourMode, setColourMode] = useState("gold");
+  const [videoShape, setVideoShape] = useState("vertical");
+  const [caption, setCaption] = useState("");
+  const [art, setArt] = useState(EMPTY_ART);
   const [progress, setProgress] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -290,8 +705,9 @@ function App() {
     };
   }, []);
 
-  const process = useCallback(async (src = imageSrc, t = threshold, d = detail) => {
+  const process = useCallback(async (src, t, m) => {
     if (exportingRef.current) return;
+    const job = ++jobRef.current;
     clearReadyVideo();
     setBusy(true);
     setError("");
@@ -300,29 +716,32 @@ function App() {
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
 
     try {
-      const result = await extractStrokes(src, t, d);
-      setStrokes(result.strokes);
-      setDimensions({ width: result.width, height: result.height });
-      if (!result.strokes.length) {
-        setError("No clear edges found. Try lowering the edge threshold.");
+      await new Promise((resolve) => setTimeout(resolve, 30)); // let the spinner appear
+      const result = await extractCurves(src, t, m);
+      if (job !== jobRef.current) return; // a newer image replaced this one
+      setArt(result);
+      if (!result.curves.length) {
+        setError("No clear edges found. Try lowering the edge sensitivity.");
       }
     } catch (err) {
       console.error(err);
+      if (job !== jobRef.current) return;
+      setArt(EMPTY_ART);
       setError("Could not read this image. Please choose a JPG, PNG or WebP image.");
     } finally {
-      setBusy(false);
+      if (job === jobRef.current) setBusy(false);
     }
-  }, [imageSrc, threshold, detail, clearReadyVideo]);
+  }, [clearReadyVideo]);
 
   useEffect(() => {
-    process(DEFAULT_IMAGE);
+    process(DEFAULT_IMAGE, DEFAULT_THRESHOLD, DEFAULT_MIN_LENGTH);
     // Load the bundled starter portrait once on mount.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const draw = useCallback((amount) => {
     const canvas = canvasRef.current;
-    if (!canvas || !dimensions.width || !dimensions.height) return;
+    if (!canvas) return;
 
     const rect = canvas.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
@@ -338,9 +757,9 @@ function App() {
 
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    drawPlot(ctx, rect.width, rect.height, dimensions, strokes, amount);
-  }, [dimensions, strokes]);
+    if (!plotterRef.current) plotterRef.current = createPlotter();
+    plotterRef.current(ctx, pixelWidth, pixelHeight, art, amount, { colourMode });
+  }, [art, colourMode]);
 
   useEffect(() => {
     draw(progress);
@@ -353,9 +772,11 @@ function App() {
   }, [draw, progress]);
 
   const startAnimation = useCallback((fromProgress = 0) => {
-    if (!strokes.length || exportingRef.current) return;
+    if (!art.curves.length || exportingRef.current) return;
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    const from = fromProgress >= 1 ? 0 : fromProgress;
     setPlaying(true);
-    animationStartRef.current = performance.now() - fromProgress * duration * 1000;
+    animationStartRef.current = performance.now() - from * duration * 1000;
 
     const tick = (now) => {
       const next = clamp(
@@ -373,7 +794,7 @@ function App() {
     };
 
     rafRef.current = requestAnimationFrame(tick);
-  }, [strokes.length, duration]);
+  }, [art, duration]);
 
   const pause = () => {
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
@@ -401,24 +822,27 @@ function App() {
     const url = URL.createObjectURL(file);
     setImageSrc(url);
     setImageName(file.name);
-    process(url, threshold, detail);
+    process(url, threshold, minLength);
     if (previousSrc.startsWith("blob:")) URL.revokeObjectURL(previousSrc);
     event.target.value = "";
   };
 
-  const visibleEquations = Math.floor(strokes.length * progress);
-  const displayed = useMemo(
-    () => strokes
-      .slice(Math.max(0, visibleEquations - 8), visibleEquations)
-      .reverse(),
-    [strokes, visibleEquations]
-  );
+  const visibleCurves = art.curves.length ? locate(art, progress).index : 0;
+  const visibleEquations = countEquations(art, progress);
+  const displayed = useMemo(() => {
+    const rows = [];
+    const oldest = Math.max(0, visibleEquations - 8);
+    for (let n = visibleEquations - 1; n >= oldest; n--) {
+      rows.push({ n, ...equationAt(art, n) });
+    }
+    return rows;
+  }, [art, visibleEquations]);
 
   const downloadCanvas = () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const link = document.createElement("a");
-    link.download = "equation-portrait.png";
+    link.download = "curve-portrait.png";
     link.href = canvas.toDataURL("image/png");
     link.click();
   };
@@ -427,7 +851,7 @@ function App() {
     if (!videoUrlRef.current) return;
     const link = document.createElement("a");
     link.href = videoUrlRef.current;
-    link.download = videoFilenameRef.current || "portrait-plot-animation.webm";
+    link.download = videoFilenameRef.current || "curve-drawing.webm";
     link.rel = "noopener";
     document.body.appendChild(link);
     link.click();
@@ -440,7 +864,7 @@ function App() {
    * on the recording canvas, so they cannot appear in the downloaded video.
    */
   const downloadAnimation = async () => {
-    if (!strokes.length || exportingRef.current) return;
+    if (!art.curves.length || exportingRef.current) return;
 
     if (
       typeof HTMLCanvasElement === "undefined" ||
@@ -463,7 +887,6 @@ function App() {
     let recorder = null;
     let wakeLock = null;
     let rafId = null;
-    let stopTimer = null;
     let settled = false;
     let paused = false;
     let activeElapsed = 0;
@@ -472,8 +895,10 @@ function App() {
     const chunks = [];
 
     const videoCanvas = document.createElement("canvas");
-    videoCanvas.width = VIDEO_WIDTH;
-    videoCanvas.height = VIDEO_HEIGHT;
+    const { width: videoWidth, height: videoHeight } = VIDEO_SIZES[videoShape];
+    videoCanvas.width = videoWidth;
+    videoCanvas.height = videoHeight;
+    const videoPlot = createPlotter();
     const videoContext = videoCanvas.getContext("2d", { alpha: false });
 
     if (!videoContext) {
@@ -509,9 +934,7 @@ function App() {
 
     const cleanup = () => {
       if (rafId !== null) cancelAnimationFrame(rafId);
-      if (stopTimer !== null) window.clearTimeout(stopTimer);
       rafId = null;
-      stopTimer = null;
       document.removeEventListener("visibilitychange", onVisibilityChange);
       releaseWakeLock();
       if (stream) stream.getTracks().forEach(track => track.stop());
@@ -530,39 +953,35 @@ function App() {
       }
     };
 
-    const finishRecording = () => {
-      if (settled || !recorder || recorder.state === "inactive") return;
-      // Leave the final, fully drawn frame on screen long enough to be encoded.
-      stopTimer = window.setTimeout(() => {
-        if (recorder && recorder.state !== "inactive") recorder.stop();
-      }, 600);
-    };
-
     const renderFrame = (amount) => {
-      drawPlot(videoContext, VIDEO_WIDTH, VIDEO_HEIGHT, dimensions, strokes, amount);
+      videoPlot(videoContext, videoWidth, videoHeight, art, amount, {
+        colourMode,
+        caption: caption.trim(),
+      });
     };
 
     const tick = (now) => {
       if (settled || paused || document.hidden) return;
 
-      const elapsed = activeElapsed + (now - runStartedAt);
+      const elapsed = activeElapsed + Math.max(0, now - runStartedAt);
       const amount = clamp(elapsed / (duration * 1000), 0, 1);
 
-      // This is a graph-only frame: no source photo, equation table or controls.
+      // Redraw every frame (also while holding the finished picture),
+      // otherwise the recorder receives no frames.
       renderFrame(amount);
 
-      if (now - lastUiUpdate > 100 || amount === 1) {
+      if (now - lastUiUpdate > 100) {
         setProgress(amount);
         lastUiUpdate = now;
       }
 
-      if (amount < 1) {
+      if (elapsed < duration * 1000 + END_HOLD_MS) {
         rafId = requestAnimationFrame(tick);
       } else {
         rafId = null;
         setProgress(1);
         setPlaying(false);
-        finishRecording();
+        if (recorder && recorder.state !== "inactive") recorder.stop();
       }
     };
 
@@ -598,7 +1017,8 @@ function App() {
       stream = videoCanvas.captureStream(VIDEO_FPS);
 
       const mimeCandidates = [
-        "video/mp4;codecs=avc1.42E01E",
+        "video/mp4;codecs=avc1.640028",
+        "video/mp4;codecs=avc1",
         "video/mp4",
         "video/webm;codecs=vp9",
         "video/webm;codecs=vp8",
@@ -613,9 +1033,9 @@ function App() {
         }
       });
 
-      recorder = supportedMime
-        ? new MediaRecorder(stream, { mimeType: supportedMime })
-        : new MediaRecorder(stream);
+      const options = { videoBitsPerSecond: 10_000_000 };
+      if (supportedMime) options.mimeType = supportedMime;
+      recorder = new MediaRecorder(stream, options);
 
       recorder.ondataavailable = event => {
         if (event.data && event.data.size > 0) chunks.push(event.data);
@@ -644,7 +1064,7 @@ function App() {
         const url = URL.createObjectURL(blob);
         videoUrlRef.current = url;
         const extension = mimeType.toLowerCase().includes("mp4") ? "mp4" : "webm";
-        const filename = `portrait-plot-animation.${extension}`;
+        const filename = `curve-drawing.${extension}`;
         videoFilenameRef.current = filename;
         setVideoReady(true);
         const link = document.createElement("a");
@@ -716,19 +1136,20 @@ function App() {
             </div>
             <div className="graph-status">
               <span className="live-dot" />
-              {busy ? "ANALYZING" : exporting ? "RECORDING GRAPH" : playing ? "PLOTTING" : progress >= 1 ? "COMPLETE" : "STANDBY"}
+              {busy ? "ANALYZING" : exporting ? "RECORDING" : playing ? "DRAWING" : progress >= 1 ? "COMPLETE" : "STANDBY"}
             </div>
           </div>
 
           <div className="canvas-wrap">
             <canvas ref={canvasRef} />
-            {!strokes.length && !busy && <div className="canvas-empty">Upload a portrait to begin</div>}
-            {busy && <div className="processing"><span className="spinner" /> Extracting contours…</div>}
-            <div className="axis-label axis-x">x</div>
-            <div className="axis-label axis-y">y</div>
+            {!art.curves.length && !busy && <div className="canvas-empty">Upload a portrait to begin</div>}
+            {art.curves.length > 0 && !busy && !playing && !exporting && progress === 0 && (
+              <div className="canvas-empty" style={{ color: "#8da9c9" }}>Press play to start drawing</div>
+            )}
+            {busy && <div className="processing"><span className="spinner" /> Tracing curves…</div>}
             <div className="plot-legend">
-              <span /> EDGE TRACE
-              <b>{visibleEquations.toLocaleString()} / {strokes.length.toLocaleString()}</b>
+              <span /> CURVE
+              <b>{visibleCurves.toLocaleString()} / {art.curves.length.toLocaleString()}</b>
             </div>
           </div>
 
@@ -768,7 +1189,7 @@ function App() {
               <button
                 className="play-btn"
                 onClick={playing ? pause : () => startAnimation(progress)}
-                disabled={busy || exporting || !strokes.length}
+                disabled={busy || exporting || !art.curves.length}
               >
                 {playing ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}
                 {playing ? "Pause" : progress >= 1 ? "Replay animation" : "Play animation"}
@@ -786,9 +1207,9 @@ function App() {
               </button>
               <button
                 className="icon-btn export-btn video-export-btn"
-                title="Download only the complete top-to-bottom graph animation"
+                title="Download the drawing animation as a video"
                 onClick={videoReady ? saveReadyVideo : downloadAnimation}
-                disabled={busy || exporting || !strokes.length}
+                disabled={busy || exporting || !art.curves.length}
               >
                 <Film size={16} />
                 <span>
@@ -800,12 +1221,12 @@ function App() {
 
           {exporting && (
             <div className="video-export-note" style={{ padding: "0 19px 13px", color: "#8da9c9", fontSize: 10 }}>
-              Recording the graph from top to bottom. Keep this page open until the video is ready.
+              Recording the drawing in real time. Keep this page open until the video is ready.
             </div>
           )}
           {videoReady && !exporting && (
             <div className="video-export-note" style={{ padding: "0 19px 13px", color: "#8da9c9", fontSize: 10 }}>
-              Your graph-only animation is ready. If automatic download was blocked, tap “Save video again”.
+              Your drawing video is ready. If automatic download was blocked, tap “Save video again”.
             </div>
           )}
         </div>
@@ -838,16 +1259,18 @@ function App() {
                 <span className="panel-kicker">03 / GENERATED FUNCTIONS</span>
                 <h3>Equation sequence</h3>
               </div>
-              <span className="count-pill">{visibleEquations} / {strokes.length}</span>
+              <span className="count-pill">{visibleEquations} / {art.segments}</span>
             </div>
             <div className="equation-list">
-              {displayed.length ? displayed.map((stroke, index) => (
+              {displayed.length ? displayed.map(({ n, curve, from, to }) => (
                 <Equation
-                  key={visibleEquations - index}
-                  stroke={stroke}
-                  index={visibleEquations - index - 1}
-                  width={dimensions.width}
-                  height={dimensions.height}
+                  key={n}
+                  from={from}
+                  to={to}
+                  colour={curve[colourMode]}
+                  index={n}
+                  width={art.width}
+                  height={art.height}
                 />
               )) : (
                 <div className="equation-placeholder">
@@ -877,8 +1300,8 @@ function App() {
                 </label>
                 <input
                   type="range"
-                  min="35"
-                  max="190"
+                  min="30"
+                  max="200"
                   value={threshold}
                   disabled={exporting}
                   onChange={event => setThreshold(+event.target.value)}
@@ -886,27 +1309,26 @@ function App() {
                 <div className="range-hint"><span>More detail</span><span>Less detail</span></div>
 
                 <label className="range-label detail-label">
-                  <span>Trace density</span>
-                  <b>{detail === 1 ? "Fine" : detail === 2 ? "Balanced" : "Loose"}</b>
+                  <span>Shortest curve</span><b>{minLength}px</b>
                 </label>
                 <input
                   type="range"
-                  min="1"
-                  max="5"
+                  min="4"
+                  max="60"
                   step="1"
-                  value={detail}
+                  value={minLength}
                   disabled={exporting}
-                  onChange={event => setDetail(+event.target.value)}
+                  onChange={event => setMinLength(+event.target.value)}
                 />
-                <div className="range-hint"><span>Dense</span><span>Sparse</span></div>
+                <div className="range-hint"><span>Keep tiny details</span><span>Cleaner</span></div>
 
                 <label className="range-label duration-label">
                   <span>Animation duration</span><b>{duration}s</b>
                 </label>
                 <input
                   type="range"
-                  min="6"
-                  max="60"
+                  min="10"
+                  max="90"
                   step="1"
                   value={duration}
                   disabled={exporting}
@@ -915,14 +1337,53 @@ function App() {
                     clearReadyVideo();
                   }}
                 />
-                <div className="range-hint"><span>6 seconds</span><span>60 seconds</span></div>
+                <div className="range-hint"><span>10 seconds</span><span>90 seconds</span></div>
+
+                <label className="range-label duration-label">
+                  <span>Line colours</span>
+                </label>
+                <select
+                  style={FIELD_STYLE}
+                  value={colourMode}
+                  disabled={exporting}
+                  onChange={event => { setColourMode(event.target.value); clearReadyVideo(); }}
+                >
+                  <option value="gold">Gold and blue (like the Short)</option>
+                  <option value="photo">Colours from my photo</option>
+                </select>
+
+                <label className="range-label">
+                  <span>Video shape</span>
+                </label>
+                <select
+                  style={FIELD_STYLE}
+                  value={videoShape}
+                  disabled={exporting}
+                  onChange={event => { setVideoShape(event.target.value); clearReadyVideo(); }}
+                >
+                  <option value="vertical">Vertical 9:16 (Shorts)</option>
+                  <option value="landscape">Landscape 16:9</option>
+                </select>
+
+                <label className="range-label">
+                  <span>Video title (optional)</span>
+                </label>
+                <input
+                  type="text"
+                  style={FIELD_STYLE}
+                  value={caption}
+                  maxLength={80}
+                  placeholder="For Lokkhi, with love ❤️"
+                  disabled={exporting}
+                  onChange={event => { setCaption(event.target.value); clearReadyVideo(); }}
+                />
 
                 <button
                   className="apply-btn"
-                  onClick={() => process(imageSrc, threshold, detail)}
+                  onClick={() => process(imageSrc, threshold, minLength)}
                   disabled={busy || exporting}
                 >
-                  {busy ? "Processing…" : "Regenerate equations"}<span>↗</span>
+                  {busy ? "Processing…" : "Regenerate curves"}<span>↗</span>
                 </button>
               </div>
             )}
