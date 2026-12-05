@@ -40,6 +40,30 @@ const FIELD_STYLE = {
   boxSizing: "border-box",
 };
 
+/* ---------- Video export settings ---------- */
+
+// Bitrate for a 1080x1920 frame. Smaller frames get a proportionally smaller bitrate.
+const VIDEO_BITRATE = 6_000_000;
+// Frames waiting inside the encoder. Each one is a full picture in memory,
+// so the export loop waits whenever the encoder falls behind.
+const ENCODER_QUEUE_LIMIT = 4;
+// H.264 High / Main / Baseline, level 4.0 (enough for 1080x1920 at 30 fps).
+const H264_CODECS = ["avc1.640028", "avc1.4d0028", "avc1.420028"];
+// Writes the encoded frames into a real .mp4 file. It is loaded the first time
+// you export, so there is nothing to install. To bundle it instead, run
+// `npm i mp4-muxer` and replace the import() inside loadMuxer() with
+// import("mp4-muxer").
+const MUXER_URL = "https://cdn.jsdelivr.net/npm/mp4-muxer@5/+esm";
+// Used only when WebCodecs is missing and we have to record in real time.
+const RECORDER_MIME_TYPES = [
+  "video/mp4;codecs=avc1.640028",
+  "video/mp4;codecs=avc1",
+  "video/mp4",
+  "video/webm;codecs=vp9",
+  "video/webm;codecs=vp8",
+  "video/webm",
+];
+
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
 }
@@ -630,6 +654,366 @@ function createPlotter() {
   };
 }
 
+/* ---------- 5. Video export ----------
+ *
+ * Why the old export saved only a few seconds on phones:
+ * it recorded the canvas live with MediaRecorder, so the length of the file
+ * was decided by how many frames the phone's encoder actually received in
+ * real time. A phone has to draw a 1080x1920 picture, redraw the preview,
+ * re-render React and hardware-encode at 10 Mbps all at once. As soon as it
+ * (or the browser's power saving / screen dimming) falls behind, frames stop
+ * arriving and the recording simply ends at the last frame it got.
+ *
+ * The new export does not depend on speed. Every frame is drawn on its own
+ * clock and handed to the H.264 encoder (WebCodecs) with an exact timestamp
+ * (frame 0 = 0 s, frame 1 = 1/30 s, ...), then written into an .mp4. A slow
+ * phone only takes longer to finish; the video is always the full length.
+ * Browsers without WebCodecs fall back to the old real-time recording.
+ */
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const evenSize = (value) => Math.max(2, Math.round(value / 2) * 2);
+
+function looksLikePhone() {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  return (
+    /Android|iPhone|iPad|iPod|Mobile/i.test(ua) ||
+    (/Macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1) // iPad asking for the desktop site
+  );
+}
+
+function triggerDownload(url, filename) {
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.rel = "noopener";
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
+// Keeps the screen on while exporting. Returns a function that lets go again.
+async function keepScreenAwake() {
+  let lock = null;
+  let released = false;
+
+  const acquire = async () => {
+    if (released || lock || !("wakeLock" in navigator) || document.hidden) return;
+    try {
+      const sentinel = await navigator.wakeLock.request("screen");
+      if (released) {
+        sentinel.release().catch(() => {});
+        return;
+      }
+      lock = sentinel;
+      lock.addEventListener("release", () => {
+        lock = null;
+      }, { once: true });
+    } catch {
+      // Wake Lock is best-effort; not every browser or device allows it.
+    }
+  };
+  const onVisible = () => {
+    if (!document.hidden) acquire();
+  };
+
+  document.addEventListener("visibilitychange", onVisible);
+  await acquire();
+
+  return async () => {
+    released = true;
+    document.removeEventListener("visibilitychange", onVisible);
+    if (lock) {
+      try {
+        await lock.release();
+      } catch {
+        // already released
+      }
+      lock = null;
+    }
+  };
+}
+
+let muxerPromise = null;
+function loadMuxer() {
+  if (!muxerPromise) {
+    muxerPromise = import(/* @vite-ignore */ /* webpackIgnore: true */ MUXER_URL).catch((error) => {
+      muxerPromise = null; // allow a retry on the next export
+      throw error;
+    });
+  }
+  return muxerPromise;
+}
+
+// Finds an H.264 setup this device can really encode. Tries the full size
+// first, then about two thirds of it (720x1280) for weaker devices.
+async function pickEncoderConfig(width, height) {
+  for (const scale of [1, 2 / 3]) {
+    const w = evenSize(width * scale);
+    const h = evenSize(height * scale);
+    for (const codec of H264_CODECS) {
+      const config = {
+        codec,
+        width: w,
+        height: h,
+        bitrate: Math.round((VIDEO_BITRATE * w * h) / (1080 * 1920)),
+        framerate: VIDEO_FPS,
+      };
+      try {
+        const { supported } = await VideoEncoder.isConfigSupported(config);
+        if (supported) return config;
+      } catch {
+        // try the next combination
+      }
+    }
+  }
+  return null;
+}
+
+// Preferred export: exact length, any phone speed. Returns an MP4 Blob.
+async function encodeWithWebCodecs({
+  art, colourMode, caption, duration, width, height, onProgress, shouldStop,
+}) {
+  if (typeof VideoEncoder === "undefined" || typeof VideoFrame === "undefined") {
+    throw new Error("WebCodecs is not available in this browser");
+  }
+  const config = await pickEncoderConfig(width, height);
+  if (!config) throw new Error("No supported H.264 encoder on this device");
+  const { Muxer, ArrayBufferTarget } = await loadMuxer();
+
+  const canvas = document.createElement("canvas");
+  canvas.width = config.width;
+  canvas.height = config.height;
+  const ctx = canvas.getContext("2d", { alpha: false });
+  if (!ctx) throw new Error("Could not create the video canvas");
+
+  const muxer = new Muxer({
+    target: new ArrayBufferTarget(),
+    video: { codec: "avc", width: config.width, height: config.height },
+    fastStart: "in-memory", // puts the index first so phone galleries show the length at once
+  });
+
+  let encoderError = null;
+  const encoder = new VideoEncoder({
+    output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+    error: (error) => {
+      encoderError = error;
+    },
+  });
+  encoder.configure(config);
+
+  const plot = createPlotter();
+  const drawFrames = Math.max(1, Math.round(duration * VIDEO_FPS));
+  const totalFrames = drawFrames + Math.round((END_HOLD_MS / 1000) * VIDEO_FPS);
+  const frameMicros = 1_000_000 / VIDEO_FPS;
+
+  try {
+    for (let i = 0; i < totalFrames; i++) {
+      if (shouldStop()) throw Object.assign(new Error("Export cancelled"), { code: "cancelled" });
+      if (encoderError) throw encoderError;
+
+      // Do not pile up full-size pictures in memory if the encoder is slower than us.
+      while (encoder.encodeQueueSize > ENCODER_QUEUE_LIMIT) {
+        if (encoderError) throw encoderError;
+        if (shouldStop()) throw Object.assign(new Error("Export cancelled"), { code: "cancelled" });
+        await sleep(2);
+      }
+
+      plot(ctx, config.width, config.height, art, Math.min(1, i / drawFrames), { colourMode, caption });
+
+      const frame = new VideoFrame(canvas, {
+        timestamp: Math.round(i * frameMicros),
+        duration: Math.round(frameMicros),
+      });
+      try {
+        encoder.encode(frame, { keyFrame: i % (VIDEO_FPS * 2) === 0 });
+      } finally {
+        frame.close();
+      }
+
+      if (i % 8 === 0) {
+        onProgress(i / totalFrames, Math.min(1, i / drawFrames));
+        await sleep(0); // let the page breathe
+      }
+    }
+
+    await encoder.flush();
+    if (encoderError) throw encoderError;
+    muxer.finalize();
+  } finally {
+    if (encoder.state !== "closed") {
+      try {
+        encoder.close();
+      } catch {
+        // already closed
+      }
+    }
+  }
+
+  onProgress(1, 1);
+  return new Blob([muxer.target.buffer], { type: "video/mp4" });
+}
+
+// Fallback for browsers without WebCodecs: record the canvas live.
+// This is the old method, with a lighter load for phones.
+function recordRealtime({
+  art, colourMode, caption, duration, width, height, bitrate, onProgress, shouldStop,
+}) {
+  return new Promise((resolve, reject) => {
+    if (!HTMLCanvasElement.prototype.captureStream || typeof window.MediaRecorder === "undefined") {
+      reject(Object.assign(new Error("Recording is not supported"), { code: "unsupported" }));
+      return;
+    }
+
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    // Some phone browsers only capture canvases that are part of the page.
+    Object.assign(canvas.style, {
+      position: "fixed",
+      right: "0",
+      bottom: "0",
+      width: "2px",
+      height: "2px",
+      opacity: "0.01",
+      pointerEvents: "none",
+      zIndex: "-1",
+    });
+    document.body.appendChild(canvas);
+    const ctx = canvas.getContext("2d", { alpha: false });
+    if (!ctx) {
+      canvas.remove();
+      reject(new Error("Could not create the video canvas"));
+      return;
+    }
+
+    const plot = createPlotter();
+    const totalMs = duration * 1000 + END_HOLD_MS;
+    const chunks = [];
+    let stream = null;
+    let recorder = null;
+    let rafId = null;
+    let settled = false;
+    let paused = false;
+    let finishing = false; // true once WE asked the recorder to stop
+    let activeElapsed = 0;
+    let runStartedAt = 0;
+    let lastReport = 0;
+
+    const render = (amount) => plot(ctx, width, height, art, amount, { colourMode, caption });
+
+    const cleanup = () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = null;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (stream) stream.getTracks().forEach((track) => track.stop());
+      canvas.remove();
+    };
+
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (recorder && recorder.state !== "inactive") {
+        try { recorder.stop(); } catch { /* already stopped */ }
+      }
+      reject(error);
+    };
+
+    const tick = (now) => {
+      if (settled || paused || document.hidden) return;
+      if (shouldStop()) {
+        fail(Object.assign(new Error("Export cancelled"), { code: "cancelled" }));
+        return;
+      }
+
+      const elapsed = activeElapsed + Math.max(0, now - runStartedAt);
+      render(clamp(elapsed / (duration * 1000), 0, 1));
+
+      if (now - lastReport > 250) {
+        onProgress(clamp(elapsed / totalMs, 0, 1), clamp(elapsed / (duration * 1000), 0, 1));
+        lastReport = now;
+      }
+
+      if (elapsed < totalMs) {
+        rafId = requestAnimationFrame(tick);
+      } else {
+        rafId = null;
+        finishing = true;
+        onProgress(1, 1);
+        if (recorder && recorder.state !== "inactive") recorder.stop();
+      }
+    };
+
+    function onVisibilityChange() {
+      if (document.hidden) {
+        if (!paused && !settled) {
+          activeElapsed += performance.now() - runStartedAt;
+          paused = true;
+          if (rafId !== null) cancelAnimationFrame(rafId);
+          rafId = null;
+          if (recorder?.state === "recording") {
+            try { recorder.pause(); } catch { /* best-effort pause */ }
+          }
+        }
+      } else if (paused && !settled) {
+        paused = false;
+        runStartedAt = performance.now();
+        if (recorder?.state === "paused") {
+          try { recorder.resume(); } catch { /* best-effort resume */ }
+        }
+        rafId = requestAnimationFrame(tick);
+      }
+    }
+
+    try {
+      render(0); // paint frame zero before the stream opens
+      stream = canvas.captureStream(VIDEO_FPS);
+
+      const supportedMime = RECORDER_MIME_TYPES.find((type) => {
+        try {
+          return typeof MediaRecorder.isTypeSupported === "function" && MediaRecorder.isTypeSupported(type);
+        } catch {
+          return false;
+        }
+      });
+      const options = { videoBitsPerSecond: bitrate };
+      if (supportedMime) options.mimeType = supportedMime;
+      recorder = new MediaRecorder(stream, options);
+
+      recorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) chunks.push(event.data);
+      };
+      recorder.onerror = () => {
+        fail(new Error("The browser encountered an error while recording."));
+      };
+      recorder.onstop = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const mimeType = recorder.mimeType || supportedMime || "video/webm";
+        const blob = new Blob(chunks, { type: mimeType });
+        if (!blob.size) {
+          reject(Object.assign(new Error("Empty video"), { code: "empty" }));
+          return;
+        }
+        // If the recorder stopped by itself, the video is shorter than planned.
+        resolve({ blob, mimeType, endedEarly: !finishing });
+      };
+
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      recorder.start(1000);
+      activeElapsed = 0;
+      runStartedAt = performance.now();
+      rafId = requestAnimationFrame(tick);
+    } catch (error) {
+      fail(error);
+    }
+  });
+}
+
 /* One row of the equation window, written like
  *   x(t) = 0.853 + (0.862 − 0.853)t
  *   y(t) = -0.996 · 0 ≤ t ≤ 1
@@ -667,6 +1051,7 @@ function App() {
   const rafRef = useRef(null);
   const animationStartRef = useRef(0);
   const exportingRef = useRef(false);
+  const cancelExportRef = useRef(false);
   const videoUrlRef = useRef(null);
   const videoFilenameRef = useRef(null);
   const plotterRef = useRef(null);
@@ -684,7 +1069,10 @@ function App() {
   const [progress, setProgress] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [exportMode, setExportMode] = useState("encode"); // "encode" (frame by frame) or "record" (real time)
+  const [exportPercent, setExportPercent] = useState(0);
   const [videoReady, setVideoReady] = useState(false);
+  const [videoNote, setVideoNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [showSettings, setShowSettings] = useState(true);
   const [error, setError] = useState("");
@@ -696,10 +1084,12 @@ function App() {
       videoFilenameRef.current = null;
     }
     setVideoReady(false);
+    setVideoNote("");
   }, []);
 
   useEffect(() => {
     return () => {
+      cancelExportRef.current = true; // stops a video export that is still running
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
       if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
     };
@@ -849,247 +1239,108 @@ function App() {
 
   const saveReadyVideo = () => {
     if (!videoUrlRef.current) return;
-    const link = document.createElement("a");
-    link.href = videoUrlRef.current;
-    link.download = videoFilenameRef.current || "curve-drawing.webm";
-    link.rel = "noopener";
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
+    triggerDownload(videoUrlRef.current, videoFilenameRef.current || "curve-drawing.mp4");
   };
 
   /*
    * Export only the graph animation.
    * The source portrait panel and equation list are deliberately not drawn
-   * on the recording canvas, so they cannot appear in the downloaded video.
+   * on the export canvas, so they cannot appear in the downloaded video.
+   *
+   * 1) Preferred: draw every frame on a fixed clock, encode it to H.264 with
+   *    WebCodecs and write an .mp4. The result always has the full length,
+   *    no matter how slow the phone is.
+   * 2) Fallback (no WebCodecs): record the canvas live with MediaRecorder.
    */
   const downloadAnimation = async () => {
     if (!art.curves.length || exportingRef.current) return;
-
-    if (
-      typeof HTMLCanvasElement === "undefined" ||
-      !HTMLCanvasElement.prototype.captureStream ||
-      typeof window.MediaRecorder === "undefined"
-    ) {
-      setError("Video recording is not supported by this browser. Try an up-to-date Chrome, Edge, Firefox or Safari browser.");
-      return;
-    }
 
     clearReadyVideo();
     setError("");
     pause();
     setProgress(0);
+    setExportPercent(0);
+    setExportMode("encode");
     exportingRef.current = true;
+    cancelExportRef.current = false;
     setExporting(true);
     setPlaying(true);
 
-    let stream = null;
-    let recorder = null;
-    let wakeLock = null;
-    let rafId = null;
-    let settled = false;
-    let paused = false;
-    let activeElapsed = 0;
-    let runStartedAt = 0;
-    let lastUiUpdate = 0;
-    const chunks = [];
-
-    const videoCanvas = document.createElement("canvas");
-    const { width: videoWidth, height: videoHeight } = VIDEO_SIZES[videoShape];
-    videoCanvas.width = videoWidth;
-    videoCanvas.height = videoHeight;
-    const videoPlot = createPlotter();
-    const videoContext = videoCanvas.getContext("2d", { alpha: false });
-
-    if (!videoContext) {
-      exportingRef.current = false;
-      setExporting(false);
-      setPlaying(false);
-      setError("Could not create the video canvas.");
-      return;
-    }
-
-    const releaseWakeLock = async () => {
-      if (wakeLock) {
-        try {
-          await wakeLock.release();
-        } catch {
-          // Wake Lock release is best-effort.
-        }
-        wakeLock = null;
-      }
+    const { width, height } = VIDEO_SIZES[videoShape];
+    const shared = {
+      art,
+      colourMode,
+      caption: caption.trim(),
+      duration,
+      shouldStop: () => cancelExportRef.current,
     };
 
-    const requestWakeLock = async () => {
-      if (!("wakeLock" in navigator) || document.hidden || wakeLock) return;
-      try {
-        wakeLock = await navigator.wakeLock.request("screen");
-        wakeLock.addEventListener("release", () => {
-          wakeLock = null;
-        }, { once: true });
-      } catch {
-        // Not all browsers/devices allow Wake Lock.
-      }
+    let lastReport = 0;
+    const onProgress = (done, drawn) => {
+      const now = performance.now();
+      if (done < 1 && now - lastReport < 200) return; // keep React updates cheap
+      lastReport = now;
+      setExportPercent(Math.round(done * 100));
+      setProgress(drawn);
     };
 
-    const cleanup = () => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
-      rafId = null;
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-      releaseWakeLock();
-      if (stream) stream.getTracks().forEach(track => track.stop());
-    };
-
-    const fail = (message) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      exportingRef.current = false;
-      setExporting(false);
-      setPlaying(false);
-      setError(message);
-      if (recorder && recorder.state !== "inactive") {
-        try { recorder.stop(); } catch { /* already stopped */ }
-      }
-    };
-
-    const renderFrame = (amount) => {
-      videoPlot(videoContext, videoWidth, videoHeight, art, amount, {
-        colourMode,
-        caption: caption.trim(),
-      });
-    };
-
-    const tick = (now) => {
-      if (settled || paused || document.hidden) return;
-
-      const elapsed = activeElapsed + Math.max(0, now - runStartedAt);
-      const amount = clamp(elapsed / (duration * 1000), 0, 1);
-
-      // Redraw every frame (also while holding the finished picture),
-      // otherwise the recorder receives no frames.
-      renderFrame(amount);
-
-      if (now - lastUiUpdate > 100) {
-        setProgress(amount);
-        lastUiUpdate = now;
-      }
-
-      if (elapsed < duration * 1000 + END_HOLD_MS) {
-        rafId = requestAnimationFrame(tick);
-      } else {
-        rafId = null;
-        setProgress(1);
-        setPlaying(false);
-        if (recorder && recorder.state !== "inactive") recorder.stop();
-      }
-    };
-
-    const onVisibilityChange = () => {
-      if (document.hidden) {
-        if (!paused && !settled) {
-          activeElapsed += performance.now() - runStartedAt;
-          paused = true;
-          if (rafId !== null) cancelAnimationFrame(rafId);
-          rafId = null;
-          if (recorder?.state === "recording") {
-            try { recorder.pause(); } catch { /* best-effort pause */ }
-          }
-          releaseWakeLock();
-        }
-      } else if (paused && !settled) {
-        paused = false;
-        runStartedAt = performance.now();
-        requestWakeLock();
-        if (recorder?.state === "paused") {
-          try { recorder.resume(); } catch { /* best-effort resume */ }
-        }
-        rafId = requestAnimationFrame(tick);
-      }
-    };
-
+    const releaseScreen = await keepScreenAwake();
     try {
-      // Paint frame zero before opening the recording stream.
-      renderFrame(0);
+      let result;
+      try {
+        const blob = await encodeWithWebCodecs({ ...shared, width, height, onProgress });
+        result = { blob, mimeType: "video/mp4", endedEarly: false };
+      } catch (err) {
+        if (cancelExportRef.current) return;
+        console.warn("Frame-by-frame export is not available here, recording in real time instead:", err);
 
-      // Realtime capture is more broadly supported than manual requestFrame
-      // capture on mobile Safari and several Android browsers.
-      stream = videoCanvas.captureStream(VIDEO_FPS);
+        lastReport = 0;
+        setExportMode("record");
+        setExportPercent(0);
+        setProgress(0);
 
-      const mimeCandidates = [
-        "video/mp4;codecs=avc1.640028",
-        "video/mp4;codecs=avc1",
-        "video/mp4",
-        "video/webm;codecs=vp9",
-        "video/webm;codecs=vp8",
-        "video/webm",
-      ];
-      const supportedMime = mimeCandidates.find(type => {
-        try {
-          return typeof MediaRecorder.isTypeSupported === "function" &&
-            MediaRecorder.isTypeSupported(type);
-        } catch {
-          return false;
-        }
-      });
+        // Real-time recording is heavy, so phones get a smaller picture and bitrate.
+        const phone = looksLikePhone();
+        const scale = phone ? 2 / 3 : 1;
+        result = await recordRealtime({
+          ...shared,
+          width: evenSize(width * scale),
+          height: evenSize(height * scale),
+          bitrate: phone ? 4_000_000 : 8_000_000,
+          onProgress,
+        });
+      }
+      if (cancelExportRef.current) return;
 
-      const options = { videoBitsPerSecond: 10_000_000 };
-      if (supportedMime) options.mimeType = supportedMime;
-      recorder = new MediaRecorder(stream, options);
-
-      recorder.ondataavailable = event => {
-        if (event.data && event.data.size > 0) chunks.push(event.data);
-      };
-
-      recorder.onerror = () => {
-        fail("The browser encountered an error while recording. Please try again.");
-      };
-
-      recorder.onstop = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        exportingRef.current = false;
-        setExporting(false);
-        setPlaying(false);
-        setProgress(1);
-
-        const mimeType = recorder.mimeType || supportedMime || "video/webm";
-        const blob = new Blob(chunks, { type: mimeType });
-        if (!blob.size) {
-          setError("The browser created an empty video. Please try another browser.");
-          return;
-        }
-
-        const url = URL.createObjectURL(blob);
-        videoUrlRef.current = url;
-        const extension = mimeType.toLowerCase().includes("mp4") ? "mp4" : "webm";
-        const filename = `curve-drawing.${extension}`;
-        videoFilenameRef.current = filename;
-        setVideoReady(true);
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = filename;
-        link.rel = "noopener";
-        link.style.display = "none";
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-      };
-
-      await requestWakeLock();
-      document.addEventListener("visibilitychange", onVisibilityChange);
-
-      recorder.start(1000);
-      activeElapsed = 0;
-      runStartedAt = performance.now();
-      rafId = requestAnimationFrame(tick);
-
+      setProgress(1);
+      const url = URL.createObjectURL(result.blob);
+      videoUrlRef.current = url;
+      const extension = result.mimeType.toLowerCase().includes("mp4") ? "mp4" : "webm";
+      videoFilenameRef.current = `curve-drawing.${extension}`;
+      if (result.endedEarly) {
+        setVideoNote("The browser stopped recording early, so this video is shorter than the animation. Try again, or use an up-to-date Chrome.");
+      }
+      setVideoReady(true);
+      triggerDownload(url, videoFilenameRef.current);
     } catch (err) {
+      if (cancelExportRef.current) return;
       console.error("Animation export failed:", err);
-      fail("Could not start the video recording. Check browser support and try again.");
+      if (err?.code === "unsupported") {
+        setError("Video recording is not supported by this browser. Try an up-to-date Chrome, Edge, Firefox or Safari browser.");
+      } else if (err?.code === "empty") {
+        setError("The browser created an empty video. Please try another browser.");
+      } else {
+        setError("Could not create the video. Please try again.");
+      }
+    } finally {
+      await releaseScreen();
+      exportingRef.current = false;
+      setExporting(false);
+      setPlaying(false);
     }
   };
+
+  const encoding = exporting && exportMode === "encode";
 
   return (
     <main className="app-shell">
@@ -1136,7 +1387,7 @@ function App() {
             </div>
             <div className="graph-status">
               <span className="live-dot" />
-              {busy ? "ANALYZING" : exporting ? "RECORDING" : playing ? "DRAWING" : progress >= 1 ? "COMPLETE" : "STANDBY"}
+              {busy ? "ANALYZING" : exporting ? (encoding ? "ENCODING" : "RECORDING") : playing ? "DRAWING" : progress >= 1 ? "COMPLETE" : "STANDBY"}
             </div>
           </div>
 
@@ -1213,7 +1464,9 @@ function App() {
               >
                 <Film size={16} />
                 <span>
-                  {exporting ? "Recording…" : videoReady ? "Save video again" : "Download video"}
+                  {exporting
+                    ? (encoding ? `Encoding… ${exportPercent}%` : "Recording…")
+                    : videoReady ? "Save video again" : "Download video"}
                 </span>
               </button>
             </div>
@@ -1221,12 +1474,15 @@ function App() {
 
           {exporting && (
             <div className="video-export-note" style={{ padding: "0 19px 13px", color: "#8da9c9", fontSize: 10 }}>
-              Recording the drawing in real time. Keep this page open until the video is ready.
+              {encoding
+                ? `Building the full ${duration}-second video frame by frame (${exportPercent}%). A slower phone just takes longer. Keep this page open until it is ready.`
+                : "Recording the drawing in real time. Keep this page open until the video is ready."}
             </div>
           )}
           {videoReady && !exporting && (
             <div className="video-export-note" style={{ padding: "0 19px 13px", color: "#8da9c9", fontSize: 10 }}>
               Your drawing video is ready. If automatic download was blocked, tap “Save video again”.
+              {videoNote && <> {videoNote}</>}
             </div>
           )}
         </div>
