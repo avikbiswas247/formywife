@@ -1486,7 +1486,7 @@ function App() {
         <div className="graph-panel">
           <div className="panel-head">
             <div>
-              <span className="panel-kicker">01 / GRAPHING PLANE</span>
+              <span className="panel-kicker">GRAPHING PLANE</span>
               <h2>Live plotter</h2>
             </div>
             <div className="graph-status">
@@ -1593,7 +1593,7 @@ function App() {
         <aside className="side-panel">
           <div className="side-section source-section">
             <div className="section-heading">
-              <span className="panel-kicker">02 / SOURCE IMAGE</span>
+              <span className="panel-kicker"> SOURCE IMAGE</span>
               <ImageIcon size={16} />
             </div>
             <div className="source-preview">
@@ -1615,7 +1615,7 @@ function App() {
           <div className="side-section equations-section">
             <div className="equations-title">
               <div>
-                <span className="panel-kicker">03 / GENERATED FUNCTIONS</span>
+                <span className="panel-kicker">GENERATED FUNCTIONS</span>
                 <h3>Equation sequence</h3>
               </div>
               <span className="count-pill">{visibleEquations} / {art.segments}</span>
@@ -1645,7 +1645,7 @@ function App() {
               className="section-heading heading-button"
               onClick={() => setShowSettings(!showSettings)}
             >
-              <span className="panel-kicker">04 / TRACE SETTINGS</span>
+              <span className="panel-kicker"> TRACE SETTINGS</span>
               <span className="heading-right">
                 <SlidersHorizontal size={15} />
                 <ChevronDown size={14} className={showSettings ? "chevron open" : "chevron"} />
