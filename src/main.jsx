@@ -1570,7 +1570,7 @@ function App() {
                 <span>
                   {exporting
                     ? (encoding ? `Encoding… ${exportPercent}%` : "Recording…")
-                    : videoReady ? "Save video" : "Download video"}
+                    : videoReady ? "Share video" : "Download video"}
                 </span>
               </button>
             </div>
