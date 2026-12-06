@@ -668,7 +668,9 @@ function createPlotter() {
  * clock and handed to the H.264 encoder (WebCodecs) with an exact timestamp
  * (frame 0 = 0 s, frame 1 = 1/30 s, ...), then written into an .mp4. A slow
  * phone only takes longer to finish; the video is always the full length.
- * Browsers without WebCodecs fall back to the old real-time recording.
+ * Browsers without WebCodecs use a lower-load MediaRecorder fallback.
+ * The fallback is real-time by nature, so an interrupted recording is rejected
+ * instead of being presented as a successfully exported short video.
  */
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -858,8 +860,45 @@ async function encodeWithWebCodecs({
 
 // Fallback for browsers without WebCodecs: record the canvas live.
 // This is the old method, with a lighter load for phones.
+// Read the encoded file's own duration. This catches a mobile browser that
+// silently produces a short file even though the recording UI reached 100%.
+async function assertMinimumVideoDuration(blob, minimumSeconds) {
+  const url = URL.createObjectURL(blob);
+  const video = document.createElement("video");
+  video.preload = "metadata";
+  video.muted = true;
+  video.playsInline = true;
+
+  try {
+    const actualDuration = await new Promise((resolve, reject) => {
+      video.onloadedmetadata = () => resolve(video.duration);
+      video.onerror = () => reject(Object.assign(
+        new Error("The exported video could not be read by the browser."),
+        { code: "invalid-video" }
+      ));
+      video.src = url;
+      video.load();
+    });
+
+    // Some browsers do not report a finite duration for a Blob preview. In that
+    // case rely on the recorder's completion checks instead of guessing.
+    if (Number.isFinite(actualDuration) && actualDuration < minimumSeconds - 0.75) {
+      throw Object.assign(
+        new Error(`The encoded video is only ${actualDuration.toFixed(2)} seconds long.`),
+        { code: "video-too-short", actualDuration, expectedDuration: minimumSeconds }
+      );
+    }
+    return actualDuration;
+  } finally {
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+    URL.revokeObjectURL(url);
+  }
+}
+
 function recordRealtime({
-  art, colourMode, caption, duration, width, height, bitrate, onProgress, shouldStop,
+  art, colourMode, caption, duration, width, height, bitrate, fps = VIDEO_FPS, onProgress, shouldStop,
 }) {
   return new Promise((resolve, reject) => {
     if (!HTMLCanvasElement.prototype.captureStream || typeof window.MediaRecorder === "undefined") {
@@ -890,7 +929,7 @@ function recordRealtime({
     }
 
     const plot = createPlotter();
-    const totalMs = duration * 1000 + END_HOLD_MS;
+    const totalMs = Math.max(1, duration * 1000 + END_HOLD_MS);
     const chunks = [];
     let stream = null;
     let recorder = null;
@@ -970,7 +1009,7 @@ function recordRealtime({
 
     try {
       render(0); // paint frame zero before the stream opens
-      stream = canvas.captureStream(VIDEO_FPS);
+      stream = canvas.captureStream(fps);
 
       const supportedMime = RECORDER_MIME_TYPES.find((type) => {
         try {
@@ -999,12 +1038,26 @@ function recordRealtime({
           reject(Object.assign(new Error("Empty video"), { code: "empty" }));
           return;
         }
-        // If the recorder stopped by itself, the video is shorter than planned.
-        resolve({ blob, mimeType, endedEarly: !finishing });
+        // Never offer a truncated clip as a successful export. Mobile browsers
+        // can stop MediaRecorder when the page is suspended or the encoder fails.
+        const elapsed = activeElapsed + (paused ? 0 : Math.max(0, performance.now() - runStartedAt));
+        const complete = finishing && elapsed >= totalMs - 300;
+
+        if (!complete) {
+          reject(Object.assign(
+            new Error("The phone/browser stopped recording before the full animation was captured."),
+            { code: "recording-interrupted", elapsedMs: elapsed, expectedMs: totalMs }
+          ));
+          return;
+        }
+
+        resolve({ blob, mimeType, endedEarly: false });
       };
 
       document.addEventListener("visibilitychange", onVisibilityChange);
-      recorder.start(1000);
+      // Avoid fragmented MP4/WebM chunks on mobile Safari. The browser emits
+      // one completed Blob when stop() is called.
+      recorder.start();
       activeElapsed = 0;
       runStartedAt = performance.now();
       rafId = requestAnimationFrame(tick);
@@ -1053,6 +1106,7 @@ function App() {
   const exportingRef = useRef(false);
   const cancelExportRef = useRef(false);
   const videoUrlRef = useRef(null);
+  const videoBlobRef = useRef(null);
   const videoFilenameRef = useRef(null);
   const plotterRef = useRef(null);
   const jobRef = useRef(0);
@@ -1081,6 +1135,7 @@ function App() {
     if (videoUrlRef.current) {
       URL.revokeObjectURL(videoUrlRef.current);
       videoUrlRef.current = null;
+      videoBlobRef.current = null;
       videoFilenameRef.current = null;
     }
     setVideoReady(false);
@@ -1237,9 +1292,41 @@ function App() {
     link.click();
   };
 
-  const saveReadyVideo = () => {
-    if (!videoUrlRef.current) return;
-    triggerDownload(videoUrlRef.current, videoFilenameRef.current || "curve-drawing.mp4");
+  const saveReadyVideo = async () => {
+    const blob = videoBlobRef.current;
+    const url = videoUrlRef.current;
+    if (!blob || !url) return;
+
+    const filename = videoFilenameRef.current || "curve-drawing.mp4";
+
+    // Mobile browsers do not consistently honour <a download> for Blob URLs.
+    // A real user-triggered share action is more reliable on iOS and Android.
+    if (
+      looksLikePhone() &&
+      typeof navigator !== "undefined" &&
+      typeof navigator.share === "function" &&
+      typeof File !== "undefined"
+    ) {
+      try {
+        const file = new File([blob], filename, { type: blob.type || "video/mp4" });
+        if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+          await navigator.share({
+            files: [file],
+            title: "Curve drawing",
+            text: "The completed mathematical portrait animation",
+          });
+          return;
+        }
+      } catch (shareError) {
+        // The user closing the native share sheet is not an export failure.
+        if (shareError?.name === "AbortError") return;
+        console.warn("Native video sharing was unavailable; using browser download.", shareError);
+      }
+    }
+
+    // Keep this inside the button click handler so mobile browsers retain
+    // the user's activation permission for the download/open action.
+    triggerDownload(url, filename);
   };
 
   /*
@@ -1289,6 +1376,7 @@ function App() {
       let result;
       try {
         const blob = await encodeWithWebCodecs({ ...shared, width, height, onProgress });
+        await assertMinimumVideoDuration(blob, duration + END_HOLD_MS / 1000);
         result = { blob, mimeType: "video/mp4", endedEarly: false };
       } catch (err) {
         if (cancelExportRef.current) return;
@@ -1299,29 +1387,34 @@ function App() {
         setExportPercent(0);
         setProgress(0);
 
-        // Real-time recording is heavy, so phones get a smaller picture and bitrate.
+        // Real-time fallback is expensive on phones. Use 720x1280 at 24 fps
+        // instead of trying to capture a full-resolution 30 fps canvas.
         const phone = looksLikePhone();
         const scale = phone ? 2 / 3 : 1;
         result = await recordRealtime({
           ...shared,
           width: evenSize(width * scale),
           height: evenSize(height * scale),
-          bitrate: phone ? 4_000_000 : 8_000_000,
+          bitrate: phone ? 2_500_000 : 8_000_000,
+          fps: phone ? 24 : VIDEO_FPS,
           onProgress,
         });
+        await assertMinimumVideoDuration(result.blob, duration + END_HOLD_MS / 1000);
       }
       if (cancelExportRef.current) return;
 
       setProgress(1);
       const url = URL.createObjectURL(result.blob);
       videoUrlRef.current = url;
+      videoBlobRef.current = result.blob;
       const extension = result.mimeType.toLowerCase().includes("mp4") ? "mp4" : "webm";
       videoFilenameRef.current = `curve-drawing.${extension}`;
-      if (result.endedEarly) {
-        setVideoNote("The browser stopped recording early, so this video is shorter than the animation. Try again, or use an up-to-date Chrome.");
-      }
+      setVideoNote(
+        looksLikePhone()
+          ? "Your complete video is ready. Tap Save video and choose Save Video or Save to Files in the phone's share sheet."
+          : "Your complete video is ready. Tap Save video to download it."
+      );
       setVideoReady(true);
-      triggerDownload(url, videoFilenameRef.current);
     } catch (err) {
       if (cancelExportRef.current) return;
       console.error("Animation export failed:", err);
@@ -1329,6 +1422,17 @@ function App() {
         setError("Video recording is not supported by this browser. Try an up-to-date Chrome, Edge, Firefox or Safari browser.");
       } else if (err?.code === "empty") {
         setError("The browser created an empty video. Please try another browser.");
+      } else if (err?.code === "recording-interrupted") {
+        const seconds = Math.max(0, Math.round((err.elapsedMs || 0) / 1000));
+        setError(
+          `Your phone stopped the live recording after about ${seconds} seconds, so the incomplete clip was not saved. Keep this page open and the screen awake, then try again in Chrome or an updated Safari.`
+        );
+      } else if (err?.code === "video-too-short") {
+        setError(
+          `The browser produced a ${err.actualDuration.toFixed(1)}-second file instead of the complete animation. It was not saved. Try again with the page in the foreground, or use a newer browser.`
+        );
+      } else if (err?.code === "invalid-video") {
+        setError("The browser created a video file that it cannot read. Please try a newer Chrome or Safari browser.");
       } else {
         setError("Could not create the video. Please try again.");
       }
@@ -1466,7 +1570,7 @@ function App() {
                 <span>
                   {exporting
                     ? (encoding ? `Encoding… ${exportPercent}%` : "Recording…")
-                    : videoReady ? "Save video again" : "Download video"}
+                    : videoReady ? "Save video" : "Download video"}
                 </span>
               </button>
             </div>
@@ -1476,13 +1580,12 @@ function App() {
             <div className="video-export-note" style={{ padding: "0 19px 13px", color: "#8da9c9", fontSize: 10 }}>
               {encoding
                 ? `Building the full ${duration}-second video frame by frame (${exportPercent}%). A slower phone just takes longer. Keep this page open until it is ready.`
-                : "Recording the drawing in real time. Keep this page open until the video is ready."}
+                : "Using the phone's live video encoder. Keep this page open, do not switch apps, and keep the screen awake until the video is ready."}
             </div>
           )}
           {videoReady && !exporting && (
             <div className="video-export-note" style={{ padding: "0 19px 13px", color: "#8da9c9", fontSize: 10 }}>
-              Your drawing video is ready. If automatic download was blocked, tap “Save video again”.
-              {videoNote && <> {videoNote}</>}
+              {videoNote || "Your drawing video is ready. Tap Save video to download it."}
             </div>
           )}
         </div>
