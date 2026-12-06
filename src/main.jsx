@@ -1682,7 +1682,7 @@ function App() {
                 <div className="range-hint"><span>Keep tiny details</span><span>Cleaner</span></div>
 
                 <label className="range-label duration-label">
-                  <span>Animation duration</span><b>{duration}s</b>
+                  <span>Video duration</span><b>{duration}s</b>
                 </label>
                 <input
                   type="range"
