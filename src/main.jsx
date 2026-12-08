@@ -20,7 +20,7 @@ const VIDEO_SIZES = {
   vertical: { width: 1080, height: 1920 }, // YouTube Shorts / Reels
   landscape: { width: 1920, height: 1080 },
 };
-const END_HOLD_MS = 2000; // how long the finished drawing stays on screen
+const END_HOLD_MS = 4000; // how long the finished drawing stays on screen
 const WORK_SIZE = 900; // longest side of the image used for tracing
 const PEN_LIFT = 8; // short pause between two curves
 const DEFAULT_THRESHOLD = 105; // "Edge sensitivity" (higher = fewer details)
